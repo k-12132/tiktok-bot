@@ -704,6 +704,38 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
 
+def select_downloaded_video(directory: Path) -> Path:
+    """Only accept a completed media file, never downloader sidecars or fragments."""
+    files = [
+        path for path in directory.iterdir()
+        if path.name in {"video.mp4", "video.webm", "video.mkv", "video.mov", "video.m4v"}
+        and path.is_file() and not path.is_symlink() and path.stat().st_size > 0
+    ]
+    if not files:
+        raise RuntimeError("no completed downloader output")
+    if len(files) != 1:
+        raise RuntimeError("ambiguous downloader output")
+    video_path = files[0]
+    if video_path.stat().st_size > MAX_VIDEO_BYTES:
+        raise RuntimeError("downloaded file exceeds Telegram limit")
+    return video_path
+
+
+def download_failure_message(error: Exception) -> str:
+    detail = str(error).lower()
+    if "log in for access" in detail or "login required" in detail:
+        return "❌ هذا المحتوى يتطلب تسجيل الدخول إلى المنصة. أرسل رابط فيديو متاح للعامة."
+    if "exceeds telegram limit" in detail:
+        return "❌ حجم الفيديو يتجاوز الحد المسموح. جرّب فيديو أقصر."
+    if "10231" in detail or "video not available" in detail:
+        return "❌ لم تتمكن أداة التحميل من الوصول إلى الفيديو. قد يكون مقيدًا أو غير متاح مؤقتًا."
+    if "downloader output" in detail:
+        return "❌ لم ينتج المستخرج ملف فيديو صالحًا. جرّب رابط فيديو عامًا آخر."
+    if "download timed out" in detail:
+        return "❌ انتهت مهلة التحميل. حاول مرة أخرى لاحقًا."
+    return "❌ تعذر تحميل الفيديو أو إرساله. جرّب رابطًا عامًا آخر أو حاول لاحقًا."
+
+
 async def download_video(url: str, directory: Path) -> Path:
     output_template = str(directory / "video.%(ext)s")
     command = (
@@ -759,13 +791,7 @@ async def download_video(url: str, directory: Path) -> Path:
         detail = stderr.decode("utf-8", errors="replace")[-500:]
         raise RuntimeError(f"yt-dlp failed: {detail}")
 
-    files = [path for path in directory.iterdir() if path.is_file()]
-    if len(files) != 1:
-        raise RuntimeError("unexpected downloader output")
-    video_path = files[0]
-    if video_path.stat().st_size > MAX_VIDEO_BYTES:
-        raise RuntimeError("downloaded file exceeds Telegram limit")
-    return video_path
+    return select_downloaded_video(directory)
 
 
 async def normalize_video_for_snapchat(video_path: Path, directory: Path) -> Path:
@@ -1024,12 +1050,10 @@ async def download_social_video(
                 STORE.save_owner_video(user.id, sent_video.video.file_id, platform)
             STORE.record_download(user.id)
             await send_download_followups(message, context.bot.username, user.id)
-        except Exception:
+        except Exception as exc:
             logger.exception("%s video download or upload failed", platform)
             STORE.record_failure()
-            await message.reply_text(
-                "❌ تعذر تحميل الفيديو. تأكد أنه عام وغير مقيد، ثم حاول رابطًا آخر."
-            )
+            await message.reply_text(download_failure_message(exc))
         finally:
             try:
                 await progress_message.delete()
