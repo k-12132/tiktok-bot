@@ -15,7 +15,7 @@ from typing import Iterator
 from urllib.parse import urlencode, urlparse
 
 from activation import verify
-from public_photos import download_public_photos
+from public_photos import PhotoUnavailable, download_public_photos
 from imageio_ffmpeg import get_ffmpeg_exe
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
@@ -724,7 +724,7 @@ def download_failure_message(error: Exception) -> str:
     if "ip address is blocked" in detail or "http error 429" in detail:
         return "⚠️ المنصة لا تتيح التحميل من الخادم مؤقتًا. جرّب لاحقًا."
     if "unsupported url" in detail:
-        return "❌ الرابط لا يشير إلى فيديو مدعوم. انسخ رابط الفيديو نفسه من التطبيق."
+        return "❌ لم يتمكن البوت من استخراج الفيديو أو الصور من الرابط العام."
     if "log in for access" in detail or "login required" in detail:
         return "❌ هذا المحتوى يتطلب تسجيل الدخول إلى المنصة. أرسل رابط فيديو متاح للعامة."
     if "exceeds telegram limit" in detail:
@@ -1020,11 +1020,13 @@ async def download_social_video(
             try:
                 photos = []
                 photo_post = platform == "TikTok" and "/photo/" in urlparse(url).path
-                photo_candidate = photo_post or (platform == "TikTok" and urlparse(url).hostname in ("vm.tiktok.com", "vt.tiktok.com")) or (platform == "Instagram" and urlparse(url).path.startswith(("/p/", "/share/p/")))
+                photo_candidate = photo_post or (platform == "TikTok" and not re.search(r"/video/\d+", urlparse(url).path)) or (platform == "Instagram" and urlparse(url).path.startswith(("/p/", "/share/p/")))
                 if photo_candidate:
                     with performance.stage("download"):
                         try:
                             photos = await asyncio.to_thread(download_public_photos, url, platform, work_dir)
+                        except PhotoUnavailable:
+                            raise RuntimeError("public photo unavailable") from None
                         except (OSError, ValueError):
                             if photo_post:
                                 raise RuntimeError("public photo unavailable") from None
