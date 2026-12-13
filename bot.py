@@ -373,8 +373,6 @@ def subscription_keyboard(bot_username: str = "") -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"📢 اشترك في {channel}", url=f"https://t.me/{channel[1:]}")]
         for channel in CHANNELS
     ]
-    payload = f"activate_{bot_username}" if bot_username else "activate"
-    rows.append([InlineKeyboardButton("👻 فعّل بوت سناب شات", url=f"https://t.me/Khsnapchat_bot?start={payload}")])
     rows.append(
         [InlineKeyboardButton("✅ تحققت من الاشتراك", callback_data="check_subscription")]
     )
@@ -425,12 +423,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if match:
                 inviter = int(match.group(1))
         STORE.register_user(user.id, inviter)
-    if user and context.args and context.args[0].startswith("snap_"):
-        if verify(ACTIVATION_SECRET, context.args[0], user.id):
-            STORE.activate_snapchat(user.id)
-        else:
-            await send_subscription_message(update, "انتهت صلاحية التفعيل أو الرابط غير صالح. افتح بوت سناب وأعد التفعيل.")
-            return
     await send_subscription_message(update)
 
 
@@ -610,8 +602,7 @@ async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def send_subscription_message(update: Update, extra_text: str = "") -> None:
     text = (
         "🎬 حمّل مقاطع TikTok وInstagram بسهولة وبالصوت!\n\n"
-        "📢 للبدء، اشترك في القناة، ثم افتح بوت سناب شات واضغط بدء.\n"
-        "👻 اضغط زر العودة من بوت سناب لإتمام التفعيل، ثم اضغط زر التحقق هنا:"
+        "📢 للبدء، اشترك في القناة ثم اضغط زر التحقق هنا:"
     )
     if extra_text:
         text += f"\n\n⚠️ {extra_text}"
@@ -684,10 +675,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if missing:
         await send_subscription_message(update, "اشترك في جميع القنوات ثم أعد التحقق.")
-        return
-
-    if not STORE.snapchat_activated(query.from_user.id):
-        await send_subscription_message(update, "فعّل بوت سناب شات أولًا ثم اضغط زر العودة منه.")
         return
 
     if query.message:
@@ -902,14 +889,8 @@ async def send_download_followups(message, bot_username: str, user_id: int) -> N
             noon_ad_keyboard(),
         ),
         (
-            "👻 تبي تحمّل ستوري سناب شات؟\n\n"
-            "جرّب Download bot from Snapchat 📥\n"
-            "أرسل رابط الستوري العام واستلم الصور والفيديوهات داخل تيليجرام!\n\n"
-            "اضغط الزر وجرّبه الآن 👇",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("👻 تحميل ستوري سناب شات", url="https://t.me/Khsnapchat_bot")],
-                *social_keyboard(bot_username, user_id).inline_keyboard,
-            ]),
+            "💡 تابعنا على تيك توك وسناب شات وشارك البوت مع أصدقائك!",
+            social_keyboard(bot_username, user_id),
         ),
     )
     for text, keyboard in followups:
@@ -978,10 +959,6 @@ async def download_social_video(
         return
     if missing:
         await send_subscription_message(update)
-        return
-
-    if not STORE.snapchat_activated(user.id):
-        await send_subscription_message(update, "فعّل بوت سناب شات أولًا ثم اضغط زر العودة منه.")
         return
 
     url = message.text.strip()
@@ -1076,7 +1053,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def post_init(application: Application) -> None:
-    logger.info("Snapchat activation gate enabled; signing_configured=%s", len(ACTIVATION_SECRET) >= 32)
+    logger.info("Channel subscription gate enabled; Snapchat activation not required")
     await application.bot.set_my_commands(
         [
             BotCommand("start", "بدء استخدام البوت"),
