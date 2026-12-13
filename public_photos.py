@@ -127,6 +127,40 @@ def photo_urls(html, final_url, platform):
             stack.extend(v for v in node.values() if isinstance(v,(dict,list)))
     return groups[0][:MAX_PHOTOS] if len(groups)==1 else []
 
+class PublicGallery(HTMLParser):
+    """Only collect images inside an explicitly labelled public slideshow."""
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.groups = []
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        marker = (a.get("data-e2e") or "").lower()
+        group = self.stack[-1][1] if self.stack else None
+        if marker in ("photo-mode", "photo-carousel", "photo-mode-container", "image-post"):
+            if group is None:
+                group = []
+                self.groups.append(group)
+        if tag == "img" and group is not None:
+            link = a.get("src") or a.get("data-src")
+            if link and allowed(link, "TikTok", True) and link not in group:
+                group.append(link)
+        if tag not in ("img","meta","link","input","br","hr","source","area","base","col","embed","param","track","wbr"):
+            self.stack.append((tag,group))
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack)-1,-1,-1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+
+def gallery_urls(html, final_url):
+    if not is_photo_post(final_url, "TikTok"):
+        return []
+    parser = PublicGallery()
+    parser.feed(html)
+    groups = [g for g in parser.groups if g]
+    return groups[0][:MAX_PHOTOS] if len(groups)==1 else []
+
 def is_photo_post(url, platform):
     return platform == "TikTok" and bool(re.search(r"/photo/\d+(?:/|$)", urlsplit(url).path))
 
@@ -141,6 +175,8 @@ def download_public_photos(url, platform, directory):
             raise PhotoUnavailable("photo page unavailable")
         return []
     urls = photo_urls(data.decode("utf-8","replace"), final, platform)
+    if is_photo_post(final, platform) and not urls:
+        urls = gallery_urls(data.decode("utf-8","replace"), final)
     if is_photo_post(final, platform) and not urls:
         raise PhotoUnavailable("public photo metadata unavailable")
     paths = []

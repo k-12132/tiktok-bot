@@ -38,3 +38,15 @@ class PublicPhotosTests(unittest.TestCase):
         with patch('public_photos.fetch', return_value=('https://www.tiktok.com/@test/photo/123','text/html',b'<html></html>')):
             with self.assertRaises(PhotoUnavailable):
                 download_public_photos('https://vt.tiktok.com/example/','TikTok',None)
+
+    def test_gallery_fallback_excludes_unrelated_images(self):
+        from public_photos import gallery_urls
+        a='https://a.tiktokcdn.com/a.jpg'
+        html='<img src="https://a.tiktokcdn.com/avatar.jpg"><div data-e2e="photo-carousel"><img src="'+a+'"><img src="https://evil.example/a.jpg"></div>'
+        self.assertEqual(gallery_urls(html,'https://www.tiktok.com/@test/photo/123'),[a])
+        self.assertEqual(gallery_urls(html,'https://www.tiktok.com/@test/video/123'),[])
+
+    def test_gallery_rejects_multiple_groups(self):
+        from public_photos import gallery_urls
+        html='<div data-e2e="photo-carousel"><img src="https://a.tiktokcdn.com/a.jpg"></div><div data-e2e="photo-carousel"><img src="https://a.tiktokcdn.com/b.jpg"></div>'
+        self.assertEqual(gallery_urls(html,'https://www.tiktok.com/@test/photo/123'),[])
