@@ -26,3 +26,15 @@ class PublicPhotosTests(unittest.TestCase):
         self.assertFalse(allowed('https://tiktokcdn.com.evil.example/a.jpg','TikTok',True))
         self.assertFalse(allowed('https://127.0.0.1/a.jpg','Instagram',True))
         self.assertFalse(allowed('https://a.cdninstagram.com/a.jpg','Instagram'))
+
+    def test_alternate_tiktok_metadata(self):
+        url='https://a.tiktokcdn.com/a.jpg'
+        post={'aweme_id':'123','image_post_info':{'images':[{'display_image':{'url_list':[url]}}]}}
+        self.assertEqual(photo_urls(page(post),'https://www.tiktok.com/@test/photo/123','TikTok'),[url])
+
+    def test_shortlink_resolved_photo_unavailable(self):
+        from unittest.mock import patch
+        from public_photos import download_public_photos, PhotoUnavailable
+        with patch('public_photos.fetch', return_value=('https://www.tiktok.com/@test/photo/123','text/html',b'<html></html>')):
+            with self.assertRaises(PhotoUnavailable):
+                download_public_photos('https://vt.tiktok.com/example/','TikTok',None)
