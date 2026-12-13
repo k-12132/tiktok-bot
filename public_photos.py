@@ -1,5 +1,6 @@
 """Public post photos only. No credentials, cookies or access bypass."""
 import json
+import os
 import re
 import urllib.request
 import urllib.error
@@ -177,6 +178,12 @@ def download_public_photos(url, platform, directory):
     urls = photo_urls(data.decode("utf-8","replace"), final, platform)
     if is_photo_post(final, platform) and not urls:
         urls = gallery_urls(data.decode("utf-8","replace"), final)
+    if is_photo_post(final, platform) and not urls and os.getenv("ENABLE_RENDERED_PHOTOS") == "1":
+        from rendered_photos import rendered_photo_urls
+        try:
+            urls = rendered_photo_urls(final, allowed, MAX_PHOTOS)
+        except Exception:
+            raise PhotoUnavailable("rendered public gallery unavailable") from None
     if is_photo_post(final, platform) and not urls:
         raise PhotoUnavailable("public photo metadata unavailable")
     paths = []
