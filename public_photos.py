@@ -92,15 +92,15 @@ def photo_urls(html, final_url, platform):
             stack.extend(node)
         elif isinstance(node, dict):
             urls = []
-            if platform == "TikTok" and str(node.get("id","")) == ident:
-                post = node.get("imagePost")
+            if platform == "TikTok" and str(node.get("id") or node.get("itemId") or node.get("aweme_id") or "") == ident:
+                post = node.get("imagePost") or node.get("image_post_info")
                 if isinstance(post,dict) and isinstance(post.get("images"),list):
                     for item in post["images"]:
                         if not isinstance(item,dict):
                             continue
-                        display = item.get("imageURL") or item.get("displayImage")
+                        display = item.get("imageURL") or item.get("displayImage") or item.get("display_image") or item
                         if isinstance(display,dict):
-                            u = first_valid(display.get("urlList") or display.get("UrlList"))
+                            u = first_valid(display.get("urlList") or display.get("UrlList") or display.get("url_list"))
                             if u:
                                 urls.append(u)
             if platform == "Instagram" and (node.get("shortcode") == ident or node.get("code") == ident):
@@ -127,11 +127,22 @@ def photo_urls(html, final_url, platform):
             stack.extend(v for v in node.values() if isinstance(v,(dict,list)))
     return groups[0][:MAX_PHOTOS] if len(groups)==1 else []
 
+def is_photo_post(url, platform):
+    return platform == "TikTok" and bool(re.search(r"/photo/\d+(?:/|$)", urlsplit(url).path))
+
+class PhotoUnavailable(ValueError):
+    """The resolved URL is a photo post, but its public images are unavailable."""
+
+
 def download_public_photos(url, platform, directory):
     final, mime, data = fetch(url, platform, PAGE_LIMIT)
     if mime not in ("text/html","application/xhtml+xml"):
+        if is_photo_post(final, platform):
+            raise PhotoUnavailable("photo page unavailable")
         return []
     urls = photo_urls(data.decode("utf-8","replace"), final, platform)
+    if is_photo_post(final, platform) and not urls:
+        raise PhotoUnavailable("public photo metadata unavailable")
     paths = []
     total = 0
     for index, link in enumerate(urls,1):
