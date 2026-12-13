@@ -65,6 +65,8 @@ ADMIN_USER_IDS = {
 LIBRARY_RETENTION_SECONDS = 30 * 86400
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 SEEN_USERS: set[int] = set()
+PROMOTION_INTERVAL_SECONDS = 1800
+LAST_PROMOTION: dict[int, float] = {}
 ACTIVE_DOWNLOAD_USERS: set[int] = set()
 VIDEO_CACHE_VERSION = "portrait-v2"
 
@@ -330,12 +332,22 @@ class BotStore:
                 FROM users
                 """
             ).fetchone()
+            now = int(time.time())
+            new_24h, active_24h, active_7d = connection.execute(
+                "SELECT COUNT(CASE WHEN first_seen >= ? THEN 1 END), "
+                "COUNT(CASE WHEN last_seen >= ? THEN 1 END), "
+                "COUNT(CASE WHEN last_seen >= ? THEN 1 END) FROM users",
+                (now - 86400, now - 86400, now - 7 * 86400),
+            ).fetchone()
             metrics = dict(connection.execute("SELECT key, value FROM metrics"))
             cached_videos = connection.execute(
                 "SELECT COUNT(*) FROM video_cache"
             ).fetchone()[0]
         return {
             "users": int(users[0]),
+            "new_24h": int(new_24h),
+            "active_24h": int(active_24h),
+            "active_7d": int(active_7d),
             "downloads": int(users[1]),
             "referrals": int(users[2]),
             "failures": int(metrics.get("downloads_failed", 0)),
@@ -432,6 +444,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if match:
                 inviter = int(match.group(1))
         STORE.register_user(user.id, inviter)
+    if user and update.effective_message:
+        missing, config_error = await get_missing_channels(context.bot, user.id)
+        if not missing and not config_error:
+            await update.effective_message.reply_text(
+                "🎬 أهلًا بك في حمّلها!\n\n"
+                "أرسل رابط فيديو عام من TikTok أو Instagram وسأحاول تحميله لك.\n"
+                "📎 انسخ الرابط من التطبيق والصقه هنا.\n\n"
+                "شارك البوت مع أصدقائك عبر /invite.",
+                reply_markup=social_keyboard(context.bot.username, user.id),
+            )
+            return
     await send_subscription_message(update)
 
 
@@ -445,6 +468,7 @@ async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await message.reply_text(
         "🎁 رابط دعوتك الخاص\n\n"
         f"👥 عدد الأشخاص الذين دعوتهم: {count}\n"
+        f"🔗 رابطك: {invite_link(context.bot.username, user.id)}\n\n"
         "شارك الرابط من الزر التالي:",
         reply_markup=social_keyboard(context.bot.username, user.id),
     )
@@ -589,8 +613,11 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     stats = STORE.statistics()
     await message.reply_text(
-        "📊 إحصائيات البوت منذ آخر تشغيل\n\n"
+        "📊 إحصائيات البوت المسجلة\n\n"
         f"👥 المستخدمون: {stats['users']}\n"
+        f"🆕 مستخدمون جدد (24 ساعة): {stats['new_24h']}\n"
+        f"📈 نشطون (24 ساعة): {stats['active_24h']}\n"
+        f"📅 نشطون (7 أيام): {stats['active_7d']}\n"
         f"✅ التحميلات الناجحة: {stats['downloads']}\n"
         f"❌ التحميلات الفاشلة: {stats['failures']}\n"
         f"🎁 الدعوات الناجحة: {stats['referrals']}\n"
@@ -897,7 +924,17 @@ async def is_ready_portrait_video(video_path: Path) -> bool:
 
 
 async def send_download_followups(message, bot_username: str, user_id: int) -> None:
-    """A failed follow-up must never retry or invalidate a delivered video."""
+    """Limit promotional messages while retaining the existing sponsor and share links."""
+    now = time.monotonic()
+    if now - LAST_PROMOTION.get(user_id, -PROMOTION_INTERVAL_SECONDS) < PROMOTION_INTERVAL_SECONDS:
+        return
+    if len(LAST_PROMOTION) >= 10000:
+        expired = [uid for uid, stamp in LAST_PROMOTION.items() if now - stamp >= PROMOTION_INTERVAL_SECONDS]
+        for uid in expired:
+            LAST_PROMOTION.pop(uid, None)
+        if len(LAST_PROMOTION) >= 10000:
+            LAST_PROMOTION.pop(next(iter(LAST_PROMOTION)))
+    LAST_PROMOTION[user_id] = now
     followups = (
         (
             "📢 إعلان\n\n"
@@ -907,7 +944,7 @@ async def send_download_followups(message, bot_username: str, user_id: int) -> N
             noon_ad_keyboard(),
         ),
         (
-            "💡 تابعنا على تيك توك وسناب شات وشارك البوت مع أصدقائك!",
+            "💙 استفدت من البوت؟ شاركه مع صديق يحتاجه!",
             social_keyboard(bot_username, user_id),
         ),
     )
