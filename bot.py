@@ -15,10 +15,11 @@ from typing import Iterator
 from urllib.parse import urlencode, urlparse
 
 from activation import verify
+from public_photos import download_public_photos
 from imageio_ffmpeg import get_ffmpeg_exe
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
-from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -64,6 +65,7 @@ ADMIN_USER_IDS = {
 LIBRARY_RETENTION_SECONDS = 30 * 86400
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 SEEN_USERS: set[int] = set()
+ACTIVE_DOWNLOAD_USERS: set[int] = set()
 VIDEO_CACHE_VERSION = "portrait-v2"
 
 TIKTOK_HOST_RE = re.compile(r"(^|\.)tiktok\.com$", re.IGNORECASE)
@@ -366,6 +368,13 @@ def get_supported_platform(value: str) -> str | None:
     ):
         return "Instagram"
     return None
+
+
+def extract_shared_url(text: str) -> str:
+    """Accept one supported URL from an app's public share caption."""
+    candidates = [url.rstrip('.,;!؟،)»') for url in re.findall(r'https://[^\s<>]+', text)]
+    supported = list(dict.fromkeys(url for url in candidates if get_supported_platform(url)))
+    return supported[0] if len(supported) == 1 else ""
 
 
 def subscription_keyboard(bot_username: str = "") -> InlineKeyboardMarkup:
@@ -710,6 +719,12 @@ def select_downloaded_video(directory: Path) -> Path:
 
 def download_failure_message(error: Exception) -> str:
     detail = str(error).lower()
+    if "public photo unavailable" in detail:
+        return "❌ لم تتوفر صور المنشور العام عبر الويب أو تجاوزت حدود التحميل."
+    if "ip address is blocked" in detail or "http error 429" in detail:
+        return "⚠️ المنصة لا تتيح التحميل من الخادم مؤقتًا. جرّب لاحقًا."
+    if "unsupported url" in detail:
+        return "❌ الرابط لا يشير إلى فيديو مدعوم. انسخ رابط الفيديو نفسه من التطبيق."
     if "log in for access" in detail or "login required" in detail:
         return "❌ هذا المحتوى يتطلب تسجيل الدخول إلى المنصة. أرسل رابط فيديو متاح للعامة."
     if "exceeds telegram limit" in detail:
@@ -769,10 +784,13 @@ async def download_video(url: str, directory: Path) -> Path:
         _, stderr = await asyncio.wait_for(
             process.communicate(), timeout=DOWNLOAD_TIMEOUT_SECONDS
         )
-    except asyncio.TimeoutError:
-        process.kill()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            process.kill()
         await process.communicate()
-        raise RuntimeError("download timed out")
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise RuntimeError("download timed out") from None
 
     if process.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace")[-500:]
@@ -961,18 +979,18 @@ async def download_social_video(
         await send_subscription_message(update)
         return
 
-    url = message.text.strip()
+    url = extract_shared_url(message.text)
     platform = get_supported_platform(url)
     if not platform:
         await message.reply_text(
-            "❌ أرسل رابط فيديو صحيحًا من TikTok أو Instagram فقط 📎"
+            "❌ أرسل رابط فيديو أو منشور صور عامًا من TikTok أو Instagram فقط 📎"
         )
         return
 
-    if platform.lower() == "tiktok" and re.search(r"/photo/\d+", url):
-        await message.reply_text("ℹ️ هذا رابط منشور صور من تيك توك. البوت يدعم الفيديوهات حاليًا؛ أرسل رابط فيديو.")
+    if user.id in ACTIVE_DOWNLOAD_USERS:
+        await message.reply_text("⏳ لديك طلب تحميل قيد التنفيذ. حاول بعد اكتماله.")
         return
-
+    ACTIVE_DOWNLOAD_USERS.add(user.id)
     performance = VideoPerformance(platform)
     try:
         cached_file_id = STORE.cached_file_id(url)
@@ -994,12 +1012,35 @@ async def download_social_video(
 
         performance.route = "pending"
         performance.result = "failed"
-        progress_message = await message.reply_text("⏳ جاري تجهيز الفيديو...")
+        progress_message = await message.reply_text("⏳ جاري تجهيز المحتوى...")
         work_dir = Path(tempfile.mkdtemp(prefix="social-video-", dir="/tmp"))
         try:
             with performance.stage("queue"):
                 await DOWNLOAD_SEMAPHORE.acquire()
             try:
+                photos = []
+                photo_post = platform == "TikTok" and "/photo/" in urlparse(url).path
+                photo_candidate = photo_post or (platform == "TikTok" and urlparse(url).hostname in ("vm.tiktok.com", "vt.tiktok.com")) or (platform == "Instagram" and urlparse(url).path.startswith(("/p/", "/share/p/")))
+                if photo_candidate:
+                    with performance.stage("download"):
+                        try:
+                            photos = await asyncio.to_thread(download_public_photos, url, platform, work_dir)
+                        except (OSError, ValueError):
+                            if photo_post:
+                                raise RuntimeError("public photo unavailable") from None
+                    if photo_post and not photos:
+                        raise RuntimeError("public photo unavailable")
+                if photos:
+                    performance.route = "photos"
+                    performance.bytes_sent = sum(p.stat().st_size for p in photos)
+                    with performance.stage("upload"):
+                        for index, path in enumerate(photos, 1):
+                            with path.open("rb") as image:
+                                await message.reply_document(document=image, filename=path.name, caption=f"📷 {index}/{len(photos)}", read_timeout=120, write_timeout=120)
+                    performance.result = "success"
+                    STORE.record_download(user.id)
+                    await send_download_followups(message, context.bot.username, user.id)
+                    return
                 with performance.stage("download"):
                     video_path = await download_video(url, work_dir)
                 with performance.stage("probe"):
@@ -1028,7 +1069,7 @@ async def download_social_video(
             STORE.record_download(user.id)
             await send_download_followups(message, context.bot.username, user.id)
         except Exception as exc:
-            logger.exception("%s video download or upload failed", platform)
+            logger.warning("%s video download or upload failed: %s; stage=%s", platform, type(exc).__name__, performance.failed_stage)
             STORE.record_failure()
             await message.reply_text(download_failure_message(exc))
         finally:
@@ -1038,11 +1079,15 @@ async def download_social_video(
                 pass
             shutil.rmtree(work_dir, ignore_errors=True)
     finally:
+        ACTIVE_DOWNLOAD_USERS.discard(user.id)
         performance.log()
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     error = context.error
+    if isinstance(error, Conflict):
+        logger.warning("Telegram polling conflict: another receiver is using this bot token")
+        return
     if isinstance(error, NetworkError):
         logger.warning("Temporary Telegram network error: %s", type(error).__name__)
         return
@@ -1067,7 +1112,7 @@ async def post_init(application: Application) -> None:
 def build_application() -> Application:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is required")
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(8).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("invite", invite_command))
     app.add_handler(CommandHandler("stats", stats_command))
