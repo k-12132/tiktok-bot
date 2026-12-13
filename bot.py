@@ -15,6 +15,7 @@ from typing import Iterator
 from urllib.parse import urlencode, urlparse
 
 from activation import verify
+from public_photos import download_public_photos
 from imageio_ffmpeg import get_ffmpeg_exe
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
@@ -718,6 +719,8 @@ def select_downloaded_video(directory: Path) -> Path:
 
 def download_failure_message(error: Exception) -> str:
     detail = str(error).lower()
+    if "public photo unavailable" in detail:
+        return "❌ لم تتوفر صور المنشور العام عبر الويب أو تجاوزت حدود التحميل."
     if "ip address is blocked" in detail or "http error 429" in detail:
         return "⚠️ المنصة لا تتيح التحميل من الخادم مؤقتًا. جرّب لاحقًا."
     if "unsupported url" in detail:
@@ -980,12 +983,8 @@ async def download_social_video(
     platform = get_supported_platform(url)
     if not platform:
         await message.reply_text(
-            "❌ أرسل رابط فيديو صحيحًا من TikTok أو Instagram فقط 📎"
+            "❌ أرسل رابط فيديو أو منشور صور عامًا من TikTok أو Instagram فقط 📎"
         )
-        return
-
-    if platform.lower() == "tiktok" and re.search(r"/photo/\d+", url):
-        await message.reply_text("ℹ️ هذا رابط منشور صور من تيك توك. البوت يدعم الفيديوهات حاليًا؛ أرسل رابط فيديو.")
         return
 
     if user.id in ACTIVE_DOWNLOAD_USERS:
@@ -1013,12 +1012,35 @@ async def download_social_video(
 
         performance.route = "pending"
         performance.result = "failed"
-        progress_message = await message.reply_text("⏳ جاري تجهيز الفيديو...")
+        progress_message = await message.reply_text("⏳ جاري تجهيز المحتوى...")
         work_dir = Path(tempfile.mkdtemp(prefix="social-video-", dir="/tmp"))
         try:
             with performance.stage("queue"):
                 await DOWNLOAD_SEMAPHORE.acquire()
             try:
+                photos = []
+                photo_post = platform == "TikTok" and "/photo/" in urlparse(url).path
+                photo_candidate = photo_post or (platform == "TikTok" and urlparse(url).hostname in ("vm.tiktok.com", "vt.tiktok.com")) or (platform == "Instagram" and urlparse(url).path.startswith(("/p/", "/share/p/")))
+                if photo_candidate:
+                    with performance.stage("download"):
+                        try:
+                            photos = await asyncio.to_thread(download_public_photos, url, platform, work_dir)
+                        except (OSError, ValueError):
+                            if photo_post:
+                                raise RuntimeError("public photo unavailable") from None
+                    if photo_post and not photos:
+                        raise RuntimeError("public photo unavailable")
+                if photos:
+                    performance.route = "photos"
+                    performance.bytes_sent = sum(p.stat().st_size for p in photos)
+                    with performance.stage("upload"):
+                        for index, path in enumerate(photos, 1):
+                            with path.open("rb") as image:
+                                await message.reply_document(document=image, filename=path.name, caption=f"📷 {index}/{len(photos)}", read_timeout=120, write_timeout=120)
+                    performance.result = "success"
+                    STORE.record_download(user.id)
+                    await send_download_followups(message, context.bot.username, user.id)
+                    return
                 with performance.stage("download"):
                     video_path = await download_video(url, work_dir)
                 with performance.stage("probe"):
